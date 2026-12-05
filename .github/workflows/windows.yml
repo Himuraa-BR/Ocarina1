@@ -1,0 +1,21 @@
+name: ocarina1 para Windows
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-python
+      - name: Compilar ocarina1.exe (portatil, sem DLLs)
+        shell: msys2 {0}
+        run: python build.py --win32 --out ocarina1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ocarina1-windows
+          path: build/ocarina1.exe
