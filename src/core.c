@@ -133,6 +133,17 @@ static int load_rom(const char *path) {
     return 1;
 }
 
+static int dphase;
+/* modo moderno: com duas direcoes (ex.: cima+direita) alterna um quadro vertical e um horizontal,
+ * o que faz o Link andar em diagonal (em zigue-zague, um pouco mais devagar) */
+static u8 dpad_fix(u8 p) {
+    if ((p & 0x30) == 0 || (p & 0xC0) == 0) return p;
+    dphase ^= 1;
+    return dphase ? (u8)(p & ~0xC0) : (u8)(p & ~0x30);
+}
+
+static int scrolling(void) { int m = ram[0x12]; return m == 4 || m == 6 || m == 7; }   /* modos de rolagem de tela */
+
 int main(int argc, char **argv) {
     const char *rom = NULL, *missing = NULL; int scale = 3, full = 0, dump_frames = -1, forget = 0; const char *dump = NULL, *dump_out = NULL; const char *sets[16]; int nsets = 0;
     for (int i = 1; i < argc; i++) {
@@ -196,7 +207,7 @@ int main(int argc, char **argv) {
             if (dump_frames >= 0 && ++loops >= dump_frames) break;
             continue;
         }
-        pad_state = pad;
+        pad_state = cfg.dmove ? dpad_fix(pad) : pad;
         int speed = (hot & HOT_FF) ? cfg.ff : 1;           /* avanco rapido */
         for (int i = 0; i < speed; i++) {
             run_frame(); frames++;
@@ -206,8 +217,10 @@ int main(int argc, char **argv) {
             }
             apu_n = 0;
         }
+        int skipped = 0;
+        if (cfg.skipscroll) for (int g = 0; g < 900 && scrolling(); g++) { run_frame(); frames++; apu_n = 0; skipped = 1; }
         memcpy(cur_img, fb, sizeof cur_img); gfx_sun(cur_img); gfx_shadow(cur_img);
-        if (first) { memcpy(prev_img, cur_img, sizeof prev_img); first = 0; }
+        if (first || skipped) { memcpy(prev_img, cur_img, sizeof prev_img); first = 0; }
         double hz = 60.0988; int n;
         if (speed > 1) { n = 1; hz *= speed; acc = 0; }
         else { acc += cfg.fps / 60.0; n = (int)acc; acc -= n; }   /* quadros exibidos por quadro do jogo */

@@ -2,7 +2,7 @@
 #include "nes.h"
 #define MAXW 2048
 #define MAXH 1920
-typedef struct { int filter, scan, vign, shadow, sun, sunk, fps, volume, ff, ks, showfps; } Cfg;
+typedef struct { int filter, scan, vign, shadow, sun, sunk, fps, volume, ff, ks, showfps, skipscroll, dmove; } Cfg;
 extern Cfg cfg;
 extern int gfx_w, gfx_h;                 /* tamanho da ultima imagem gerada */
 void cfg_default(void);

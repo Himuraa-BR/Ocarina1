@@ -11,13 +11,13 @@ static const int FF_LIST[4] = {2, 3, 4, 8};
 
 void cfg_default(void) {
     cfg.filter = 0; cfg.scan = 0; cfg.vign = 0; cfg.shadow = 0; cfg.sun = 0; cfg.sunk = 1;
-    cfg.fps = 60; cfg.volume = 100; cfg.ff = 2; cfg.ks = 4; cfg.showfps = 0;
+    cfg.fps = 60; cfg.volume = 100; cfg.ff = 2; cfg.ks = 4; cfg.showfps = 0; cfg.skipscroll = 1; cfg.dmove = 0;
 }
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 static void cfg_fix(void) {
     cfg.filter = clampi(cfg.filter, 0, 3); cfg.scan = clampi(cfg.scan, 0, 2); cfg.vign = clampi(cfg.vign, 0, 2);
     cfg.shadow = clampi(cfg.shadow, 0, 2); cfg.sun = clampi(cfg.sun, 0, 3); cfg.sunk = clampi(cfg.sunk, 0, 2);
-    cfg.volume = clampi(cfg.volume, 0, 100); cfg.showfps = clampi(cfg.showfps, 0, 1);
+    cfg.volume = clampi(cfg.volume, 0, 100); cfg.showfps = clampi(cfg.showfps, 0, 1); cfg.skipscroll = clampi(cfg.skipscroll, 0, 1); cfg.dmove = clampi(cfg.dmove, 0, 1);
     int ok = 0; for (int i = 0; i < 5; i++) if (cfg.fps == FPS_LIST[i]) ok = 1; if (!ok) cfg.fps = 60;
     ok = 0; for (int i = 0; i < 4; i++) if (cfg.ff == FF_LIST[i]) ok = 1; if (!ok) cfg.ff = 2;
     if (cfg.ks != 2 && cfg.ks != 4 && cfg.ks != 8) cfg.ks = 4;
@@ -31,6 +31,8 @@ void cfg_set(const char *kv) {
     else if (!strcmp(k, "escala")) cfg.ks = v; else if (!strcmp(k, "fpsmostra")) cfg.showfps = v;
     else if (!strcmp(k, "fps")) cfg.fps = v; else if (!strcmp(k, "volume")) cfg.volume = v;
     else if (!strcmp(k, "avanco")) cfg.ff = v;
+    else if (!strcmp(k, "transicao")) cfg.skipscroll = v;
+    else if (!strcmp(k, "movimento")) cfg.dmove = v;
     else if (!strncmp(k, "tecla", 5)) { int i = atoi(k + 5); if (i >= 0 && i < 8) km_key[i] = v; return; }
     else if (!strncmp(k, "botao", 5)) { int i = atoi(k + 5); if (i >= 0 && i < 8) km_pad[i] = v; return; }
     cfg_fix();
@@ -38,8 +40,8 @@ void cfg_set(const char *kv) {
 void cfg_load(const char *path) { FILE *f = fopen(path, "r"); if (!f) return; char l[128]; while (fgets(l, sizeof l, f)) cfg_set(l); fclose(f); }
 void cfg_save(const char *path) {
     FILE *f = fopen(path, "w"); if (!f) return;
-    fprintf(f, "filtro=%d\nlinhas=%d\nvinheta=%d\nsombra=%d\nsol=%d\nsolforca=%d\nescala=%d\nfpsmostra=%d\nfps=%d\nvolume=%d\navanco=%d\n",
-            cfg.filter, cfg.scan, cfg.vign, cfg.shadow, cfg.sun, cfg.sunk, cfg.ks, cfg.showfps, cfg.fps, cfg.volume, cfg.ff);
+    fprintf(f, "filtro=%d\nlinhas=%d\nvinheta=%d\nsombra=%d\nsol=%d\nsolforca=%d\nescala=%d\nfpsmostra=%d\nfps=%d\nvolume=%d\navanco=%d\ntransicao=%d\nmovimento=%d\n",
+            cfg.filter, cfg.scan, cfg.vign, cfg.shadow, cfg.sun, cfg.sunk, cfg.ks, cfg.showfps, cfg.fps, cfg.volume, cfg.ff, cfg.skipscroll, cfg.dmove);
     for (int i = 0; i < 8; i++) fprintf(f, "tecla%d=%d\nbotao%d=%d\n", i, km_key[i], i, km_pad[i]);
     fclose(f);
 }
@@ -280,6 +282,8 @@ static const Item ITEMS[] = {
     {"Mostrar FPS", 2, {"Desligado", "Ligado"}},
     {"Volume", 11, {0}},
     {"Avanço rápido", 4, {"2x", "3x", "4x", "8x"}},
+    {"Pular animação de tela", 2, {"Desligado", "Ligado"}},
+    {"Movimento", 2, {"Clássico", "Moderno (diagonais)"}},
     {"Controles", 0, {0}},
     {"Restaurar padrões", 0, {0}},
     {"Voltar ao jogo", 0, {0}},
@@ -296,6 +300,8 @@ static int item_get(int i) {
     case 8: return cfg.showfps;
     case 9: return cfg.volume / 10;
     case 10: for (int k = 0; k < 4; k++) if (FF_LIST[k] == cfg.ff) return k; return 0;
+    case 11: return cfg.skipscroll;
+    case 12: return cfg.dmove;
     }
     return 0;
 }
@@ -309,6 +315,8 @@ static void item_set(int i, int v) {
     case 8: cfg.showfps = v; break;
     case 9: cfg.volume = v * 10; break;
     case 10: cfg.ff = FF_LIST[v]; break;
+    case 11: cfg.skipscroll = v; break;
+    case 12: cfg.dmove = v; break;
     }
     cfg_fix();
 }
@@ -401,7 +409,7 @@ void menu_draw(const u32 *src, u32 *dst) {
     const u32 WHITE = 0xFFFFFFFF, GOLD = 0xFFFFD040, GREY = 0xFFA0A0A0;
     draw_text(dst, (256 - text_w("OCARINA1 - OPÇÕES")) / 2, 18, "OCARINA1 - OPÇÕES", GOLD);
     for (int i = 0; i < NITEMS; i++) {
-        int y = 32 + i * 12 + (i >= NITEMS - 3 ? 6 : 0);
+        int y = 30 + i * 10 + (i >= NITEMS - 3 ? 6 : 0);
         u32 col = i == sel ? GOLD : WHITE;
         if (i == sel) draw_text(dst, 12, y, ">", GOLD);
         draw_text(dst, 22, y, ITEMS[i].label, col);
