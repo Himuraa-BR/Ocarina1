@@ -1,5 +1,6 @@
 #include "nes.h"
 #include "gfx.h"
+#include <time.h>
 
 u8 A, X, Y, S = 0xFD;
 u8 fC, fZ, fI = 1, fD, fV, fN;
@@ -16,7 +17,14 @@ static int mapper, hdr_vertical, battery;
 static u8 pad_state, pad_shift, strobe;
 static u8 *missing_seen; static FILE *missing_log;
 static int use_blocks;
-static u32 cur_img[256 * 240], prev_img[256 * 240], menu_img[256 * 240], out_img[OUT_W * OUT_H];
+int km_key[8], km_pad[8];
+static const char *fps_text(void) {
+    static char b[16]; static clock_t t0; static int cnt, shown;
+    cnt++; clock_t t = clock();
+    if (t - t0 >= CLOCKS_PER_SEC) { shown = cnt; cnt = 0; t0 = t; }
+    snprintf(b, sizeof b, "FPS %d", shown); return b;
+}
+static u32 cur_img[256 * 240], prev_img[256 * 240], menu_img[256 * 240], out_img[MAXW * MAXH];
 
 /* ---------------- mapeadores ---------------- */
 static u8 mm_shift = 0x10, mm_ctrl = 0x0C, mm_chr0, mm_chr1, mm_prg;
@@ -143,6 +151,7 @@ int main(int argc, char **argv) {
     char stored[1100] = ""; const char *dd = plat_data_dir();
     if (dd && *dd) snprintf(stored, sizeof stored, "%s%s.nes", dd, APP_NAME);
     char ini[1100]; snprintf(ini, sizeof ini, "%s%s.ini", (dd ? dd : ""), APP_NAME);
+    plat_default_keys(km_key, km_pad);
     cfg_default(); cfg_load(ini); for (int i = 0; i < nsets; i++) cfg_set(sets[i]);
     if (forget && *stored) remove(stored);
     int from_stored = 0;
@@ -183,7 +192,7 @@ int main(int argc, char **argv) {
             if (r & 2) { menu_toggle(); cfg_save(ini); }
             menu_draw(cur_img, menu_img);
             gfx_render(menu_img, menu_img, 256, out_img);
-            plat_present(out_img, OUT_W, OUT_H); plat_wait(60.0988);
+            plat_present(out_img, gfx_w, gfx_h); plat_wait(60.0988);
             if (dump_frames >= 0 && ++loops >= dump_frames) break;
             continue;
         }
@@ -205,14 +214,15 @@ int main(int argc, char **argv) {
         if (n == 0) plat_wait(hz);
         for (int k = 1; k <= n; k++) {
             gfx_render(prev_img, cur_img, k * 256 / n, out_img);   /* mistura de quadros p/ 90/120/240 */
-            plat_present(out_img, OUT_W, OUT_H); plat_wait(hz * n);
+            if (cfg.showfps) { gfx_overlay(out_img, fps_text()); }
+            plat_present(out_img, gfx_w, gfx_h); plat_wait(hz * n);
         }
         memcpy(prev_img, cur_img, sizeof prev_img);
         if (frames - last_save >= 300) { save_sav(); last_save = frames; }
         if (dump_frames >= 0 && ++loops >= dump_frames) break;
     }
-    if (dump_out) { FILE *o = fopen(dump_out, "wb"); if (o) { fprintf(o, "P6\n%d %d\n255\n", OUT_W, OUT_H);
-        for (int i = 0; i < OUT_W * OUT_H; i++) { u8 c[3] = {out_img[i] >> 16, out_img[i] >> 8, out_img[i]}; fwrite(c, 1, 3, o); } fclose(o); } }
+    if (dump_out) { FILE *o = fopen(dump_out, "wb"); if (o) { fprintf(o, "P6\n%d %d\n255\n", gfx_w, gfx_h);
+        for (int i = 0; i < gfx_w * gfx_h; i++) { u8 c[3] = {out_img[i] >> 16, out_img[i] >> 8, out_img[i]}; fwrite(c, 1, 3, o); } fclose(o); } }
     if (dump) { FILE *o = fopen(dump, "wb"); if (o) { fprintf(o, "P6\n256 240\n255\n");
         for (int i = 0; i < 256 * 240; i++) { u8 c[3] = {fb[i] >> 16, fb[i] >> 8, fb[i]}; fwrite(c, 1, 3, o); } fclose(o); } }
     if (getenv("NES_DEBUG")) { fprintf(stderr,"PC=%04X S=%02X mm ctrl=%02X prg=%02X pal:",PC,S,mm_ctrl,mm_prg); for(int i=0;i<8;i++)fprintf(stderr," %02X",palram[i]); fprintf(stderr," vram:"); for(int i=0;i<8;i++)fprintf(stderr," %02X",vram[i]); fprintf(stderr," chr:"); for(int i=16;i<24;i++)fprintf(stderr," %02X",chr[i]); fprintf(stderr,"\n"); }

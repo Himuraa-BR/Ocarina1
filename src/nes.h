@@ -72,3 +72,12 @@ void plat_audio(const int16_t *s, int n);
 void plat_quit(void);
 const char *plat_data_dir(void);          /* pasta do .exe, com barra no fim ("" = nao guardar a ROM) */
 const char *plat_pick_rom(void);          /* dialogo "abrir ROM" (Windows); NULL se nao houver */
+
+/* ---- controles remapeaveis: bit i do NES (0 A,1 B,2 Select,3 Start,4 Cima,5 Baixo,6 Esquerda,7 Direita) ---- */
+extern int km_key[8];                     /* tecla (codigo do backend) ou 0 */
+extern int km_pad[8];                     /* botao do controle (codigo do backend) ou 0 */
+void plat_default_keys(int *kb, int *pad);
+int  plat_capture(int kind, int *code);   /* kind 0 = tecla, 1 = botao. 1 = capturou, 2 = cancelou (Esc), 0 = nada */
+void plat_capture_mode(int on);           /* 1 enquanto o menu espera uma tecla (Esc nao fecha o jogo) */
+const char *plat_key_name(int code);
+const char *plat_pad_name(int code);

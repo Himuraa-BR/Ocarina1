@@ -7,22 +7,24 @@
 #include "nes.h"
 
 #define NBUF 8
-static HWND hwnd; static int running = 1, fullscreen_now;
+static HWND hwnd; static int running = 1, fullscreen_now, capturing;
 static WINDOWPLACEMENT saved_wp; static DWORD saved_style;
 static const u32 *last_img; static int last_w = 256, last_h = 240;
 static HWAVEOUT hwo; static WAVEHDR wh[NBUF]; static int16_t wbuf[NBUF][2048]; static int wnext;
 static LARGE_INTEGER qpf, next_t;
 static HANDLE htimer;
+static WORD xpad_prev;
 typedef HANDLE (WINAPI *PCreateTimerEx)(LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD, DWORD);
-
 typedef struct { DWORD pkt; WORD btn; BYTE lt, rt; SHORT lx, ly, rx, ry; } XSTATE;
 typedef DWORD (WINAPI *XGetState)(DWORD, XSTATE *);
 static XGetState xget;
 
+static int xread(XSTATE *st) { memset(st, 0, sizeof *st); return xget && xget(0, st) == 0; }
+
 static void paint(HDC dc) {
     RECT rc; GetClientRect(hwnd, &rc);
     int cw = rc.right, ch = rc.bottom; if (cw < 1 || ch < 1) return;
-    int dw = cw * 240 < ch * 256 ? cw : ch * 256 / 240;           /* mantem a proporcao 256:240 */
+    int dw = cw * 240 < ch * 256 ? cw : ch * 256 / 240;
     int dh = dw * 240 / 256;
     int dx = (cw - dw) / 2, dy = (ch - dh) / 2;
     HBRUSH black = (HBRUSH)GetStockObject(BLACK_BRUSH);
@@ -61,7 +63,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: { PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); paint(dc); EndPaint(h, &ps); return 0; }
     case WM_KEYDOWN:
-        if (w == VK_ESCAPE) { if (fullscreen_now) toggle_fullscreen(); else running = 0; return 0; }
+        if (w == VK_ESCAPE) { if (capturing) return 0; if (fullscreen_now) toggle_fullscreen(); else running = 0; return 0; }
         if (w == VK_F11 && !(l & (1 << 30))) { toggle_fullscreen(); return 0; }
         break;
     case WM_SYSKEYDOWN:
@@ -92,7 +94,7 @@ int plat_init(int scale, int fullscreen) {
     timeBeginPeriod(1);
     QueryPerformanceFrequency(&qpf); QueryPerformanceCounter(&next_t);
     { PCreateTimerEx ct = (PCreateTimerEx)GetProcAddress(GetModuleHandleA("kernel32.dll"), "CreateWaitableTimerExW");
-      if (ct) htimer = ct(NULL, NULL, 0x2 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, 0x1F0003 /* TIMER_ALL_ACCESS */); }
+      if (ct) htimer = ct(NULL, NULL, 0x2, 0x1F0003); }
     HINSTANCE hi = GetModuleHandleA(NULL);
     WNDCLASSA wc; memset(&wc, 0, sizeof wc);
     wc.lpfnWndProc = wndproc; wc.hInstance = hi; wc.lpszClassName = APP_NAME;
@@ -125,7 +127,7 @@ void plat_audio(const int16_t *s, int n) {
     if (!hwo || n <= 0) return;
     if (n > 2048) n = 2048;
     WAVEHDR *h = &wh[wnext];
-    if (h->dwFlags & WHDR_INQUEUE) return;                 /* fila cheia: descarta */
+    if (h->dwFlags & WHDR_INQUEUE) return;
     memcpy(wbuf[wnext], s, n * 2); h->dwBufferLength = n * 2;
     waveOutWrite(hwo, h, sizeof *h);
     wnext = (wnext + 1) % NBUF;
@@ -133,7 +135,6 @@ void plat_audio(const int16_t *s, int n) {
 
 static int queued(void) { int c = 0; for (int i = 0; i < NBUF; i++) if (wh[i].dwFlags & WHDR_INQUEUE) c++; return c; }
 
-/* espera ate "deadline" (em ticks do QPC) sem depender da granularidade do Sleep() */
 static void wait_until(LONGLONG deadline) {
     for (;;) {
         LARGE_INTEGER n; QueryPerformanceCounter(&n);
@@ -142,20 +143,20 @@ static void wait_until(LONGLONG deadline) {
         LONGLONG us = remain * 1000000 / qpf.QuadPart;
         if (us > 2500) {
             if (htimer) {
-                LARGE_INTEGER due; due.QuadPart = -(LONGLONG)((us - 2000) * 10);   /* unidades de 100 ns */
+                LARGE_INTEGER due; due.QuadPart = -(LONGLONG)((us - 2000) * 10);
                 if (SetWaitableTimer(htimer, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(htimer, 100);
                 else Sleep(1);
             } else Sleep((DWORD)((us - 2000) / 1000));
-        } else YieldProcessor();                                                  /* ultimos ~2 ms: espera ativa */
+        } else YieldProcessor();
     }
 }
 
 void plat_wait(double hz) {
     LONGLONG ft = (LONGLONG)(qpf.QuadPart / hz), step = ft;
-    if (hwo) { int q = queued(); step += ft * (q - 3) / 100; }                    /* correcao suave pela fila de audio */
+    if (hwo) { int q = queued(); step += ft * (q - 3) / 100; }
     next_t.QuadPart += step;
     LARGE_INTEGER n; QueryPerformanceCounter(&n);
-    if (n.QuadPart > next_t.QuadPart + 3 * ft) next_t.QuadPart = n.QuadPart;      /* atrasou demais: ressincroniza */
+    if (n.QuadPart > next_t.QuadPart + 3 * ft) next_t.QuadPart = n.QuadPart;
     else wait_until(next_t.QuadPart);
 }
 
@@ -168,40 +169,71 @@ void plat_poll(u8 *pad, int *hot, int *quit) {
     MSG msg;
     while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) { if (msg.message == WM_QUIT) running = 0; TranslateMessage(&msg); DispatchMessageA(&msg); }
     *quit = !running; *hot = 0;
+    XSTATE st; int ok = xread(&st); WORD b = ok ? st.btn : 0;
     u8 p = 0;
     if (GetForegroundWindow() == hwnd) {
         #define K(vk) (GetAsyncKeyState(vk) & 0x8000)
-        if (K('X')) p |= 0x01;
-        if (K('Z')) p |= 0x02;
-        if (K(VK_RSHIFT) || K(VK_TAB) || K(VK_BACK)) p |= 0x04;
-        if (K(VK_RETURN) || K(VK_SPACE)) p |= 0x08;
-        if (K(VK_UP)) p |= 0x10;
-        if (K(VK_DOWN)) p |= 0x20;
-        if (K(VK_LEFT)) p |= 0x40;
-        if (K(VK_RIGHT)) p |= 0x80;
+        for (int i = 0; i < 8; i++) if (km_key[i] && K(km_key[i])) p |= 1 << i;
         if (K(VK_F1)) *hot |= HOT_MENU;
         if (K(VK_LSHIFT)) *hot |= HOT_FF;
         #undef K
     }
-    if (xget) {
-        XSTATE st; memset(&st, 0, sizeof st);
-        if (xget(0, &st) == 0) {
-            WORD b = st.btn;
-            if (b & (0x2000 | 0x8000)) p |= 0x01;      /* B / Y  -> A do NES */
-            if (b & (0x1000 | 0x4000)) p |= 0x02;      /* A / X  -> B do NES */
-            if (b & 0x0020) p |= 0x04;                 /* Back   -> Select   */
-            if (b & 0x0010) p |= 0x08;                 /* Start  -> Start    */
-            if ((b & 0x1) || st.ly > 12000) p |= 0x10;
-            if ((b & 0x2) || st.ly < -12000) p |= 0x20;
-            if ((b & 0x4) || st.lx < -12000) p |= 0x40;
-            if ((b & 0x8) || st.lx > 12000) p |= 0x80;
-            if ((b & 0x0100) && (b & 0x0200)) *hot |= HOT_MENU;   /* LB + RB abre o menu */
-            if (st.rt > 128) *hot |= HOT_FF;                      /* RT = avanco rapido  */
-        }
+    for (int i = 0; i < 8; i++) if (km_pad[i] && (b & km_pad[i])) p |= 1 << i;
+    if (ok) {                                                  /* analogico esquerdo e gatilho: fixos */
+        if (st.ly > 12000) p |= 0x10; if (st.ly < -12000) p |= 0x20;
+        if (st.lx < -12000) p |= 0x40; if (st.lx > 12000) p |= 0x80;
+        if ((b & 0x0100) && (b & 0x0200)) *hot |= HOT_MENU;    /* LB + RB abre o menu */
+        if (st.rt > 128) *hot |= HOT_FF;
     }
     if ((p & 0x30) == 0x30) p &= ~0x30;
     if ((p & 0xC0) == 0xC0) p &= ~0xC0;
     *pad = p;
+}
+
+void plat_capture_mode(int on) { capturing = on; }
+
+int plat_capture(int kind, int *code) {
+    XSTATE st; WORD b = xread(&st) ? st.btn : 0;
+    WORD newp = b & ~xpad_prev & 0xF3FF; xpad_prev = b;
+    if (kind == 0) {
+        if (GetAsyncKeyState(VK_ESCAPE) & 1) return 2;
+        for (int vk = 8; vk < 255; vk++)
+            if (vk != VK_ESCAPE && (GetAsyncKeyState(vk) & 1)) { *code = vk; return 1; }
+        return 0;
+    }
+    for (int i = 0; i < 16; i++) if (newp & (1 << i)) { *code = 1 << i; return 1; }
+    return 0;
+}
+
+void plat_default_keys(int *kb, int *pad) {
+    static const int k[8] = {'X', 'Z', VK_RSHIFT, VK_RETURN, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT};
+    static const int p[8] = {0x2000, 0x1000, 0x0020, 0x0010, 0x1, 0x2, 0x4, 0x8};   /* B/A/Back/Start/D-pad */
+    for (int i = 0; i < 8; i++) { kb[i] = k[i]; pad[i] = p[i]; }
+}
+
+const char *plat_key_name(int c) {
+    static char b[24];
+    if (!c) return "-";
+    if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) { b[0] = (char)c; b[1] = 0; return b; }
+    switch (c) {
+    case VK_UP: return "CIMA"; case VK_DOWN: return "BAIXO"; case VK_LEFT: return "ESQUERDA"; case VK_RIGHT: return "DIREITA";
+    case VK_RETURN: return "ENTER"; case VK_SPACE: return "ESPAÇO"; case VK_TAB: return "TAB"; case VK_BACK: return "BACKSPACE";
+    case VK_LSHIFT: return "SHIFT ESQ"; case VK_RSHIFT: return "SHIFT DIR";
+    case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL: return "CTRL";
+    case VK_MENU: return "ALT";
+    }
+    if (c >= VK_F1 && c <= VK_F12) { snprintf(b, sizeof b, "F%d", c - VK_F1 + 1); return b; }
+    snprintf(b, sizeof b, "TECLA %d", c); return b;
+}
+
+const char *plat_pad_name(int c) {
+    switch (c) {
+    case 0: return "-"; case 0x1: return "CIMA"; case 0x2: return "BAIXO"; case 0x4: return "ESQUERDA"; case 0x8: return "DIREITA";
+    case 0x10: return "START"; case 0x20: return "BACK"; case 0x40: return "L3"; case 0x80: return "R3";
+    case 0x100: return "LB"; case 0x200: return "RB"; case 0x1000: return "A"; case 0x2000: return "B";
+    case 0x4000: return "X"; case 0x8000: return "Y";
+    }
+    return "?";
 }
 
 void plat_quit(void) {

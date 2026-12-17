@@ -3,13 +3,14 @@
 
 static SDL_Window *win; static SDL_Renderer *ren; static SDL_Texture *tex; static int tex_w, tex_h;
 static SDL_AudioDeviceID adev; static SDL_GameController *pad_dev;
-static Uint64 next_t; static int fullscreen_now, want_quit;
+static Uint64 next_t; static int fullscreen_now, want_quit, capturing, cap_esc;
+static int cap_key = -1, cap_btn = -1;
 
 int plat_init(int scale, int fullscreen) {
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) < 0) { fprintf(stderr, "SDL_Init: %s\n", SDL_GetError()); return 0; }
     if (scale < 1) scale = 3;
     win = SDL_CreateWindow(APP_NAME, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 256 * scale, 240 * scale, SDL_WINDOW_RESIZABLE);
-    ren = win ? SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED) : NULL;   /* sem vsync: o ritmo e nosso */
+    ren = win ? SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED) : NULL;
     if (!ren && win) ren = SDL_CreateRenderer(win, -1, 0);
     if (!ren) { fprintf(stderr, "Janela: %s\n", SDL_GetError()); return 0; }
     SDL_RenderSetLogicalSize(ren, 256, 240);
@@ -55,46 +56,79 @@ void plat_poll(u8 *pad, int *hot, int *quit) {
     while (SDL_PollEvent(&e)) {
         if (e.type == SDL_QUIT) want_quit = 1;
         if (e.type == SDL_KEYDOWN && !e.key.repeat) {
-            if (e.key.keysym.sym == SDLK_ESCAPE) { if (fullscreen_now) { fullscreen_now = 0; SDL_SetWindowFullscreen(win, 0); } else want_quit = 1; }
+            if (e.key.keysym.sym == SDLK_ESCAPE) {
+                if (capturing) cap_esc = 1;
+                else if (fullscreen_now) { fullscreen_now = 0; SDL_SetWindowFullscreen(win, 0); }
+                else want_quit = 1;
+            }
             if (e.key.keysym.sym == SDLK_F11 || (e.key.keysym.sym == SDLK_RETURN && (e.key.keysym.mod & KMOD_ALT))) {
                 fullscreen_now = !fullscreen_now; SDL_SetWindowFullscreen(win, fullscreen_now ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
             }
+            cap_key = e.key.keysym.scancode;
         }
+        if (e.type == SDL_CONTROLLERBUTTONDOWN) cap_btn = e.cbutton.button;
         if (e.type == SDL_CONTROLLERDEVICEADDED && !pad_dev) pad_dev = SDL_GameControllerOpen(e.cdevice.which);
     }
     *quit = want_quit;
     const Uint8 *k = SDL_GetKeyboardState(NULL);
     u8 p = 0;
-    if (k[SDL_SCANCODE_X]) p |= 0x01;
-    if (k[SDL_SCANCODE_Z]) p |= 0x02;
-    if (k[SDL_SCANCODE_RSHIFT] || k[SDL_SCANCODE_TAB] || k[SDL_SCANCODE_BACKSPACE]) p |= 0x04;
-    if (k[SDL_SCANCODE_RETURN] || k[SDL_SCANCODE_SPACE]) p |= 0x08;
-    if (k[SDL_SCANCODE_UP]) p |= 0x10;
-    if (k[SDL_SCANCODE_DOWN]) p |= 0x20;
-    if (k[SDL_SCANCODE_LEFT]) p |= 0x40;
-    if (k[SDL_SCANCODE_RIGHT]) p |= 0x80;
+    for (int i = 0; i < 8; i++) if (km_key[i] > 0 && km_key[i] < SDL_NUM_SCANCODES && k[km_key[i]]) p |= 1 << i;
     if (k[SDL_SCANCODE_F1]) *hot |= HOT_MENU;
     if (k[SDL_SCANCODE_LSHIFT]) *hot |= HOT_FF;
     if (pad_dev) {
-        #define B(b) SDL_GameControllerGetButton(pad_dev, b)
-        if (B(SDL_CONTROLLER_BUTTON_B) || B(SDL_CONTROLLER_BUTTON_Y)) p |= 0x01;
-        if (B(SDL_CONTROLLER_BUTTON_A) || B(SDL_CONTROLLER_BUTTON_X)) p |= 0x02;
-        if (B(SDL_CONTROLLER_BUTTON_BACK)) p |= 0x04;
-        if (B(SDL_CONTROLLER_BUTTON_START)) p |= 0x08;
-        if (B(SDL_CONTROLLER_BUTTON_DPAD_UP)) p |= 0x10;
-        if (B(SDL_CONTROLLER_BUTTON_DPAD_DOWN)) p |= 0x20;
-        if (B(SDL_CONTROLLER_BUTTON_DPAD_LEFT)) p |= 0x40;
-        if (B(SDL_CONTROLLER_BUTTON_DPAD_RIGHT)) p |= 0x80;
-        if (B(SDL_CONTROLLER_BUTTON_LEFTSHOULDER) && B(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER)) *hot |= HOT_MENU;
+        for (int i = 0; i < 8; i++) if (km_pad[i] > 0 && SDL_GameControllerGetButton(pad_dev, (SDL_GameControllerButton)(km_pad[i] - 1))) p |= 1 << i;
+        if (SDL_GameControllerGetButton(pad_dev, SDL_CONTROLLER_BUTTON_LEFTSHOULDER) && SDL_GameControllerGetButton(pad_dev, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER)) *hot |= HOT_MENU;
         if (SDL_GameControllerGetAxis(pad_dev, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 16000) *hot |= HOT_FF;
         int ax = SDL_GameControllerGetAxis(pad_dev, SDL_CONTROLLER_AXIS_LEFTX), ay = SDL_GameControllerGetAxis(pad_dev, SDL_CONTROLLER_AXIS_LEFTY);
         if (ax < -12000) p |= 0x40; if (ax > 12000) p |= 0x80;
         if (ay < -12000) p |= 0x10; if (ay > 12000) p |= 0x20;
-        #undef B
     }
     if ((p & 0x30) == 0x30) p &= ~0x30;
     if ((p & 0xC0) == 0xC0) p &= ~0xC0;
     *pad = p;
+    *quit = want_quit;
+}
+
+void plat_capture_mode(int on) { capturing = on; cap_esc = 0; cap_key = cap_btn = -1; }
+
+int plat_capture(int kind, int *code) {
+    if (kind == 0) {
+        cap_btn = -1;
+        if (cap_esc) { cap_esc = 0; return 2; }
+        if (cap_key >= 0) { *code = cap_key; cap_key = -1; return 1; }
+    } else {
+        cap_key = -1;
+        if (cap_btn >= 0) { *code = cap_btn + 1; cap_btn = -1; return 1; }
+    }
+    return 0;
+}
+
+void plat_default_keys(int *kb, int *pad) {
+    static const int k[8] = {SDL_SCANCODE_X, SDL_SCANCODE_Z, SDL_SCANCODE_RSHIFT, SDL_SCANCODE_RETURN,
+                             SDL_SCANCODE_UP, SDL_SCANCODE_DOWN, SDL_SCANCODE_LEFT, SDL_SCANCODE_RIGHT};
+    static const int p[8] = {SDL_CONTROLLER_BUTTON_B + 1, SDL_CONTROLLER_BUTTON_A + 1, SDL_CONTROLLER_BUTTON_BACK + 1,
+                             SDL_CONTROLLER_BUTTON_START + 1, SDL_CONTROLLER_BUTTON_DPAD_UP + 1, SDL_CONTROLLER_BUTTON_DPAD_DOWN + 1,
+                             SDL_CONTROLLER_BUTTON_DPAD_LEFT + 1, SDL_CONTROLLER_BUTTON_DPAD_RIGHT + 1};
+    for (int i = 0; i < 8; i++) { kb[i] = k[i]; pad[i] = p[i]; }
+}
+
+const char *plat_key_name(int c) {
+    static char b[32];
+    const char *n = c > 0 && c < SDL_NUM_SCANCODES ? SDL_GetScancodeName((SDL_Scancode)c) : "";
+    if (!n || !*n) return "-";
+    snprintf(b, sizeof b, "%s", n);
+    for (char *q = b; *q; q++) if (*q >= 'a' && *q <= 'z') *q -= 32;
+    return b;
+}
+
+const char *plat_pad_name(int c) {
+    static char b[32];
+    if (c <= 0) return "-";
+    const char *n = SDL_GameControllerGetStringForButton((SDL_GameControllerButton)(c - 1));
+    if (!n) return "?";
+    snprintf(b, sizeof b, "%s", n);
+    for (char *q = b; *q; q++) if (*q >= 'a' && *q <= 'z') *q -= 32;
+    return b;
 }
 
 void plat_quit(void) {
