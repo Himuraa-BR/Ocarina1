@@ -4,6 +4,8 @@ u16 nt_off[4];
 u8 *chr_win[2];
 int chr_is_ram, nmi_pending, frame_done;
 u32 fb[256 * 240];
+u8 sprmask[256 * 240];
+u8 bgmask[256 * 240];
 
 static u8 ctrl, mask, status, oamaddr, rdbuf, fine_x, wlatch;
 static u16 v, t;
@@ -123,7 +125,8 @@ static void render_line(int y) {
     for (int x = 0; x < 256; x++) {
         int ci = palram[0];
         int bp = pix[x] & 3;
-        if (spx[x] && !(bp && (spx[x] & 0x40))) ci = palram[0x10 + (spx[x] & 0x0F)];
+        sprmask[y * 256 + x] = 0; bgmask[y * 256 + x] = bp != 0;
+        if (spx[x] && !(bp && (spx[x] & 0x40))) { ci = palram[0x10 + (spx[x] & 0x0F)]; sprmask[y * 256 + x] = 1; }
         else if (bp) ci = palram[pix[x] & 0x0F];
         dst[x] = 0xFF000000u | NESPAL[ci & 0x3F];
     }

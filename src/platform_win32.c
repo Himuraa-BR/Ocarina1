@@ -9,9 +9,11 @@
 #define NBUF 8
 static HWND hwnd; static int running = 1, fullscreen_now;
 static WINDOWPLACEMENT saved_wp; static DWORD saved_style;
-static const u32 *last_fb;
+static const u32 *last_img; static int last_w = 256, last_h = 240;
 static HWAVEOUT hwo; static WAVEHDR wh[NBUF]; static int16_t wbuf[NBUF][2048]; static int wnext;
 static LARGE_INTEGER qpf, next_t;
+static HANDLE htimer;
+typedef HANDLE (WINAPI *PCreateTimerEx)(LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD, DWORD);
 
 typedef struct { DWORD pkt; WORD btn; BYTE lt, rt; SHORT lx, ly, rx, ry; } XSTATE;
 typedef DWORD (WINAPI *XGetState)(DWORD, XSTATE *);
@@ -20,18 +22,18 @@ static XGetState xget;
 static void paint(HDC dc) {
     RECT rc; GetClientRect(hwnd, &rc);
     int cw = rc.right, ch = rc.bottom; if (cw < 1 || ch < 1) return;
-    int sc_n = cw * 240 < ch * 256 ? cw : ch * 256 / 240;        /* largura do destino, mantendo 256:240 */
-    int dw = sc_n, dh = sc_n * 240 / 256;
+    int dw = cw * 240 < ch * 256 ? cw : ch * 256 / 240;           /* mantem a proporcao 256:240 */
+    int dh = dw * 240 / 256;
     int dx = (cw - dw) / 2, dy = (ch - dh) / 2;
     HBRUSH black = (HBRUSH)GetStockObject(BLACK_BRUSH);
     RECT r1 = {0, 0, cw, dy}, r2 = {0, dy + dh, cw, ch}, r3 = {0, dy, dx, dy + dh}, r4 = {dx + dw, dy, cw, dy + dh};
     FillRect(dc, &r1, black); FillRect(dc, &r2, black); FillRect(dc, &r3, black); FillRect(dc, &r4, black);
-    if (!last_fb) return;
+    if (!last_img) return;
     BITMAPINFO bi; memset(&bi, 0, sizeof bi);
-    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER); bi.bmiHeader.biWidth = 256; bi.bmiHeader.biHeight = -240;
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER); bi.bmiHeader.biWidth = last_w; bi.bmiHeader.biHeight = -last_h;
     bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
     SetStretchBltMode(dc, COLORONCOLOR);
-    StretchDIBits(dc, dx, dy, dw, dh, 0, 0, 256, 240, last_fb, &bi, DIB_RGB_COLORS, SRCCOPY);
+    StretchDIBits(dc, dx, dy, dw, dh, 0, 0, last_w, last_h, last_img, &bi, DIB_RGB_COLORS, SRCCOPY);
 }
 
 static void toggle_fullscreen(void) {
@@ -89,6 +91,8 @@ int plat_init(int scale, int fullscreen) {
     SetProcessDPIAware();
     timeBeginPeriod(1);
     QueryPerformanceFrequency(&qpf); QueryPerformanceCounter(&next_t);
+    { PCreateTimerEx ct = (PCreateTimerEx)GetProcAddress(GetModuleHandleA("kernel32.dll"), "CreateWaitableTimerExW");
+      if (ct) htimer = ct(NULL, NULL, 0x2 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, 0x1F0003 /* TIMER_ALL_ACCESS */); }
     HINSTANCE hi = GetModuleHandleA(NULL);
     WNDCLASSA wc; memset(&wc, 0, sizeof wc);
     wc.lpfnWndProc = wndproc; wc.hInstance = hi; wc.lpszClassName = APP_NAME;
@@ -129,13 +133,41 @@ void plat_audio(const int16_t *s, int n) {
 
 static int queued(void) { int c = 0; for (int i = 0; i < NBUF; i++) if (wh[i].dwFlags & WHDR_INQUEUE) c++; return c; }
 
-int plat_frame(const u32 *f, u8 *pad) {
+/* espera ate "deadline" (em ticks do QPC) sem depender da granularidade do Sleep() */
+static void wait_until(LONGLONG deadline) {
+    for (;;) {
+        LARGE_INTEGER n; QueryPerformanceCounter(&n);
+        LONGLONG remain = deadline - n.QuadPart;
+        if (remain <= 0) return;
+        LONGLONG us = remain * 1000000 / qpf.QuadPart;
+        if (us > 2500) {
+            if (htimer) {
+                LARGE_INTEGER due; due.QuadPart = -(LONGLONG)((us - 2000) * 10);   /* unidades de 100 ns */
+                if (SetWaitableTimer(htimer, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(htimer, 100);
+                else Sleep(1);
+            } else Sleep((DWORD)((us - 2000) / 1000));
+        } else YieldProcessor();                                                  /* ultimos ~2 ms: espera ativa */
+    }
+}
+
+void plat_wait(double hz) {
+    LONGLONG ft = (LONGLONG)(qpf.QuadPart / hz), step = ft;
+    if (hwo) { int q = queued(); step += ft * (q - 3) / 100; }                    /* correcao suave pela fila de audio */
+    next_t.QuadPart += step;
+    LARGE_INTEGER n; QueryPerformanceCounter(&n);
+    if (n.QuadPart > next_t.QuadPart + 3 * ft) next_t.QuadPart = n.QuadPart;      /* atrasou demais: ressincroniza */
+    else wait_until(next_t.QuadPart);
+}
+
+void plat_present(const u32 *img, int w, int h) {
+    last_img = img; last_w = w; last_h = h;
+    HDC dc = GetDC(hwnd); paint(dc); ReleaseDC(hwnd, dc);
+}
+
+void plat_poll(u8 *pad, int *hot, int *quit) {
     MSG msg;
     while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) { if (msg.message == WM_QUIT) running = 0; TranslateMessage(&msg); DispatchMessageA(&msg); }
-    if (!running) return 0;
-    last_fb = f;
-    HDC dc = GetDC(hwnd); paint(dc); ReleaseDC(hwnd, dc);
-
+    *quit = !running; *hot = 0;
     u8 p = 0;
     if (GetForegroundWindow() == hwnd) {
         #define K(vk) (GetAsyncKeyState(vk) & 0x8000)
@@ -147,6 +179,8 @@ int plat_frame(const u32 *f, u8 *pad) {
         if (K(VK_DOWN)) p |= 0x20;
         if (K(VK_LEFT)) p |= 0x40;
         if (K(VK_RIGHT)) p |= 0x80;
+        if (K(VK_F1)) *hot |= HOT_MENU;
+        if (K(VK_LSHIFT)) *hot |= HOT_FF;
         #undef K
     }
     if (xget) {
@@ -161,19 +195,13 @@ int plat_frame(const u32 *f, u8 *pad) {
             if ((b & 0x2) || st.ly < -12000) p |= 0x20;
             if ((b & 0x4) || st.lx < -12000) p |= 0x40;
             if ((b & 0x8) || st.lx > 12000) p |= 0x80;
+            if ((b & 0x0100) && (b & 0x0200)) *hot |= HOT_MENU;   /* LB + RB abre o menu */
+            if (st.rt > 128) *hot |= HOT_FF;                      /* RT = avanco rapido  */
         }
     }
     if ((p & 0x30) == 0x30) p &= ~0x30;
     if ((p & 0xC0) == 0xC0) p &= ~0xC0;
     *pad = p;
-
-    /* ritmo: o audio manda; sem audio, relogio de 60.0988 Hz */
-    if (hwo) { while (queued() >= 4 && running) Sleep(1); }
-    else {
-        next_t.QuadPart += (LONGLONG)(qpf.QuadPart / 60.0988);
-        for (;;) { LARGE_INTEGER n; QueryPerformanceCounter(&n); if (n.QuadPart >= next_t.QuadPart) break; Sleep(1); }
-    }
-    return 1;
 }
 
 void plat_quit(void) {

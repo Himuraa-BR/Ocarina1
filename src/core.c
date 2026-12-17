@@ -1,4 +1,5 @@
 #include "nes.h"
+#include "gfx.h"
 
 u8 A, X, Y, S = 0xFD;
 u8 fC, fZ, fI = 1, fD, fV, fN;
@@ -15,6 +16,7 @@ static int mapper, hdr_vertical, battery;
 static u8 pad_state, pad_shift, strobe;
 static u8 *missing_seen; static FILE *missing_log;
 static int use_blocks;
+static u32 cur_img[256 * 240], prev_img[256 * 240], menu_img[256 * 240], out_img[OUT_W * OUT_H];
 
 /* ---------------- mapeadores ---------------- */
 static u8 mm_shift = 0x10, mm_ctrl = 0x0C, mm_chr0, mm_chr1, mm_prg;
@@ -124,13 +126,15 @@ static int load_rom(const char *path) {
 }
 
 int main(int argc, char **argv) {
-    const char *rom = NULL, *missing = NULL; int scale = 3, full = 0, dump_frames = -1, forget = 0; const char *dump = NULL;
+    const char *rom = NULL, *missing = NULL; int scale = 3, full = 0, dump_frames = -1, forget = 0; const char *dump = NULL, *dump_out = NULL; const char *sets[16]; int nsets = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--scale") && i + 1 < argc) scale = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--fullscreen")) full = 1;
         else if (!strcmp(argv[i], "--trace-missing") && i + 1 < argc) missing = argv[++i];
         else if (!strcmp(argv[i], "--frames") && i + 1 < argc) dump_frames = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--dump") && i + 1 < argc) dump = argv[++i];
+        else if (!strcmp(argv[i], "--dump-out") && i + 1 < argc) dump_out = argv[++i];
+        else if (!strcmp(argv[i], "--set") && i + 1 < argc && nsets < 16) sets[nsets++] = argv[++i];
         else if (!strcmp(argv[i], "--interp")) use_blocks = -1;
         else if (!strcmp(argv[i], "--trocar-rom")) forget = 1;
         else rom = argv[i];
@@ -138,6 +142,8 @@ int main(int argc, char **argv) {
     /* A ROM escolhida na primeira vez fica guardada ao lado do exe (ocarina1.nes): nas proximas e direto pro jogo. */
     char stored[1100] = ""; const char *dd = plat_data_dir();
     if (dd && *dd) snprintf(stored, sizeof stored, "%s%s.nes", dd, APP_NAME);
+    char ini[1100]; snprintf(ini, sizeof ini, "%s%s.ini", (dd ? dd : ""), APP_NAME);
+    cfg_default(); cfg_load(ini); for (int i = 0; i < nsets; i++) cfg_set(sets[i]);
     if (forget && *stored) remove(stored);
     int from_stored = 0;
     if (!rom && *stored && file_exists(stored)) { rom = stored; from_stored = 1; }
@@ -165,14 +171,48 @@ int main(int argc, char **argv) {
     if (!plat_init(scale, full)) return 1;
 
     PC = rd16(0xFFFC); S = 0xFD; fI = 1; cyc = 7;
-    int frames = 0;
+    int frames = 0, loops = 0, last_save = 0, first = 1, prevhot = 0; double acc = 0;
     for (;;) {
-        run_frame();
-        plat_audio(apu_buf, apu_n); apu_n = 0;
-        if (!plat_frame(fb, &pad_state)) break;
-        if (++frames % 300 == 0) save_sav();
-        if (dump_frames >= 0 && frames >= dump_frames) break;
+        u8 pad = 0; int hot = 0, quit = 0;
+        plat_poll(&pad, &hot, &quit);
+        if (quit) break;
+        int edge = hot & ~prevhot; prevhot = hot;
+        if (edge & HOT_MENU) { if (menu_open) cfg_save(ini); menu_toggle(); }
+        if (menu_open) {                                   /* menu: o jogo fica pausado */
+            int r = menu_input(pad);
+            if (r & 2) { menu_toggle(); cfg_save(ini); }
+            menu_draw(cur_img, menu_img);
+            gfx_render(menu_img, menu_img, 256, out_img);
+            plat_present(out_img, OUT_W, OUT_H); plat_wait(60.0988);
+            if (dump_frames >= 0 && ++loops >= dump_frames) break;
+            continue;
+        }
+        pad_state = pad;
+        int speed = (hot & HOT_FF) ? cfg.ff : 1;           /* avanco rapido */
+        for (int i = 0; i < speed; i++) {
+            run_frame(); frames++;
+            if (speed == 1) {
+                for (int k = 0; k < apu_n; k++) apu_buf[k] = (int16_t)(apu_buf[k] * cfg.volume / 100);
+                plat_audio(apu_buf, apu_n);
+            }
+            apu_n = 0;
+        }
+        memcpy(cur_img, fb, sizeof cur_img); gfx_sun(cur_img); gfx_shadow(cur_img);
+        if (first) { memcpy(prev_img, cur_img, sizeof prev_img); first = 0; }
+        double hz = 60.0988; int n;
+        if (speed > 1) { n = 1; hz *= speed; acc = 0; }
+        else { acc += cfg.fps / 60.0; n = (int)acc; acc -= n; }   /* quadros exibidos por quadro do jogo */
+        if (n == 0) plat_wait(hz);
+        for (int k = 1; k <= n; k++) {
+            gfx_render(prev_img, cur_img, k * 256 / n, out_img);   /* mistura de quadros p/ 90/120/240 */
+            plat_present(out_img, OUT_W, OUT_H); plat_wait(hz * n);
+        }
+        memcpy(prev_img, cur_img, sizeof prev_img);
+        if (frames - last_save >= 300) { save_sav(); last_save = frames; }
+        if (dump_frames >= 0 && ++loops >= dump_frames) break;
     }
+    if (dump_out) { FILE *o = fopen(dump_out, "wb"); if (o) { fprintf(o, "P6\n%d %d\n255\n", OUT_W, OUT_H);
+        for (int i = 0; i < OUT_W * OUT_H; i++) { u8 c[3] = {out_img[i] >> 16, out_img[i] >> 8, out_img[i]}; fwrite(c, 1, 3, o); } fclose(o); } }
     if (dump) { FILE *o = fopen(dump, "wb"); if (o) { fprintf(o, "P6\n256 240\n255\n");
         for (int i = 0; i < 256 * 240; i++) { u8 c[3] = {fb[i] >> 16, fb[i] >> 8, fb[i]}; fwrite(c, 1, 3, o); } fclose(o); } }
     if (getenv("NES_DEBUG")) { fprintf(stderr,"PC=%04X S=%02X mm ctrl=%02X prg=%02X pal:",PC,S,mm_ctrl,mm_prg); for(int i=0;i<8;i++)fprintf(stderr," %02X",palram[i]); fprintf(stderr," vram:"); for(int i=0;i<8;i++)fprintf(stderr," %02X",vram[i]); fprintf(stderr," chr:"); for(int i=16;i<24;i++)fprintf(stderr," %02X",chr[i]); fprintf(stderr,"\n"); }

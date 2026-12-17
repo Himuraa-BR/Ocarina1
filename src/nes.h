@@ -57,9 +57,17 @@ void apu_run(int cycles);
 
 #define APP_NAME "ocarina1"
 
-/* ---- plataforma (SDL2 ou headless) ---- */
+extern u8 sprmask[256 * 240];
+extern u8 bgmask[256 * 240];             /* pixels de fundo opacos (arvores, pedras, paredes...) */            /* pixels de sprite visiveis no quadro (para a sombra) */
+
+/* ---- plataforma (SDL2 / Win32 / headless) ---- */
+#define APP_NAME "ocarina1"
+#define HOT_MENU 1
+#define HOT_FF   2
 int  plat_init(int scale, int fullscreen);
-int  plat_frame(const u32 *fb, u8 *pad);  /* mostra o quadro, le controle, sincroniza. 0 = sair */
+void plat_poll(u8 *pad, int *hot, int *quit);          /* eventos + entrada (hot: teclas de atalho seguradas) */
+void plat_present(const u32 *img, int w, int h);       /* mostra uma imagem w x h (ARGB) */
+void plat_wait(double hz);                             /* espera o proximo quadro exibido (ritmo) */
 void plat_audio(const int16_t *s, int n);
 void plat_quit(void);
 const char *plat_data_dir(void);          /* pasta do .exe, com barra no fim ("" = nao guardar a ROM) */

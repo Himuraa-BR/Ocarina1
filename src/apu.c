@@ -113,7 +113,7 @@ void apu_run(int cycles) {
         samp_acc += 44100;
         if (samp_acc >= 1789773) {
             samp_acc -= 1789773;
-            double x = mix(), y = x - hp_x + 0.995 * hp_y; hp_x = x; hp_y = y;
+            double x = mix(), y = x - hp_x + 0.995 * hp_y; hp_x = x; if (y < 1e-9 && y > -1e-9) y = 0; hp_y = y;
             if (apu_n < 8192) apu_buf[apu_n++] = (int16_t)(y * 40000.0);
         }
     }
