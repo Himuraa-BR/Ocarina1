@@ -22,7 +22,7 @@ else:
     found = next((n for n in names if shutil.which(n)), None)
     if not found: sys.exit('Nenhum compilador C encontrado (instale gcc/clang, ou use CC="zig cc -target x86_64-windows-gnu").')
     cc = [found]
-src = [os.path.join(here, 'src', f) for f in ('core.c', 'ppu.c', 'apu.c')] + [gen]
+src = [os.path.join(here, 'src', f) for f in ('core.c', 'ppu.c', 'apu.c', 'gfx.c')] + [gen]
 flags = ['-O2', '-w', '-I' + os.path.join(here, 'src')]
 libs = ['-lm']
 if a.win32:
